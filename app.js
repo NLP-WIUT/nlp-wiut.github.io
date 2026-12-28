@@ -167,7 +167,7 @@ function makeEditor(box, draftKey, initial) {
 }
 
 // Run buttons, an input box and the output. The caller places the buttons and attaches the editor.
-function runPanel(samples, tolerance) {
+function runPanel(samples, tolerance, openEnded) {
   let editor;
   const input = h("textarea", { rows: 5, spellcheck: false, value: samples[0]?.input ?? "" });
   const output = h("div", { ariaLive: "polite" });
@@ -201,7 +201,7 @@ function runPanel(samples, tolerance) {
     for (const [i, s] of samples.entries()) {
       const r = await python.run(editor.getValue(), s.input);
       const passed = r.type === "done" && !r.failed && sameOutput(s.output, r.stdout, tolerance);
-      parts.push(h("section", { className: "sub" }, h("header", {}, `Sample ${i + 1}`, h("span", { className: "v " + (passed ? "good" : "bad") }, passed ? "Correct" : "Not correct")),
+      parts.push(h("section", { className: "sub" }, h("header", {}, `Sample ${i + 1}`, (passed || !openEnded || r.type !== "done" || r.failed) && h("span", { className: "v " + (passed ? "good" : "bad") }, passed ? "Correct" : "Not correct")),
         !passed && [report(r), h("div", { className: "muted" }, "Expected output"), h("pre", {}, s.output)]));
       output.replaceChildren(...parts);
       if (r.type !== "done") break;
@@ -298,7 +298,7 @@ async function homePage(id) {
 function resultView(sub) {
   if (sub.status === "queued" || sub.status === "running") return h("p", {}, status(sub));
   if (sub.status === "error" || !sub.result) return h("p", {}, "The judge had an internal problem with this submission. It is not your program's fault; tell your teacher.");
-  const failedSample = sub.result.subtasks.flatMap((s) => s.tests).find((t) => t.stderr || t.stdout);
+  const failedSample = sub.result.subtasks.flatMap((s) => s.tests).find((t) => (t.stderr || t.stdout) && t.verdict !== "SCORE");
   return h("div", {},
     h("p", {}, "Score for this submission: ", score(sub.score)),
     failedSample && h("div", {},
@@ -306,12 +306,12 @@ function resultView(sub) {
       failedSample.stdout && [h("div", { className: "muted" }, "Output"), h("pre", {}, failedSample.stdout)],
       failedSample.stderr && [h("div", { className: "muted" }, "Error"), h("pre", {}, failedSample.stderr)]),
     sub.result.subtasks.map((s) => h("section", { className: "sub" },
-      h("header", {}, h("span", {}, s.points ? `Subtask ${s.id}: ${s.description}` : "Samples"),
+      h("header", {}, h("span", {}, s.points ? `Subtask ${s.id}: ${s.description}${s.average !== undefined ? ` (yours: ${s.average.toFixed(2)}%)` : ""}` : "Samples"),
         s.points ? h("span", { className: "score " + (s.passed ? "s-full" : "s-zero") }, `${s.earned} / ${s.points}`) : null),
       h("div", { className: "tests" }, s.tests.map((t, i) => h("span", {
-        className: "v " + (t.verdict === "AC" ? "good" : t.verdict === "SKIP" ? "" : "bad"),
+        className: "v " + (t.verdict === "AC" ? "good" : t.verdict === "SKIP" || t.verdict === "SCORE" ? "" : "bad"),
         title: t.verdict === "SKIP" ? "Not run, because an earlier test of this subtask failed" : `${t.memory_mb} MB`,
-      }, `${i + 1}. ${VERDICTS[t.verdict]}${t.time !== undefined ? ` · ${t.time.toFixed(2)} s` : ""}`))))));
+      }, `${i + 1}. ${t.verdict === "SCORE" ? t.quality.toFixed(1) + "%" : VERDICTS[t.verdict]}${t.time !== undefined ? ` · ${t.time.toFixed(2)} s` : ""}`))))));
 }
 
 async function problemPage(id, setId, task) {
@@ -339,7 +339,7 @@ async function problemPage(id, setId, task) {
   const history = h("div");
   const locked = p.closed && !user.is_admin;
   const send = h("button", { className: "main", disabled: locked }, "Submit");
-  const panel = runPanel(p.samples ?? [], p.tolerance);
+  const panel = runPanel(p.samples ?? [], p.tolerance, Boolean(p.metric));
 
   function drawHistory(subs) {
     history.replaceChildren(subs.length ? table(["#", "Sent", "Result"], subs.map((s) => [
