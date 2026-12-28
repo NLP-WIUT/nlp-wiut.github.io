@@ -144,11 +144,11 @@ async function homePage(id) {
     return parts.join(" · ");
   };
   show("Problems", h("h1", {}, "Problems"),
-    h("p", { className: "muted" }, "Your score for a problem adds up the best result you reached on each subtask. Wrong submissions cost nothing."),
+    h("p", { className: "muted" }, "Your score for a problem adds up the best result you reached on each subtask. Wrong submissions cost nothing. Problems marked * are optional bonus challenges."),
     sets.length ? h("ul", { className: "sets" }, sets.map((s) => h("li", { className: "card set" },
       h("div", {}, h("h2", {}, s.title), h("span", { className: "muted" }, about(s))),
       h("ul", { className: "tasks" }, s.tasks.map((t) => h("li", {},
-        h("a", { href: `#/p/${s.id}/${t.id}` }, `${t.id}. ${t.title}`),
+        h("a", { href: `#/p/${s.id}/${t.id}` }, `${t.id}${t.level === "bonus" ? "*" : ""}. ${t.title}`),
         h("span", { className: "muted" }, t.level), score(t.score)))))))
       : h("p", { className: "card" }, "No problems are open yet. They appear here when your teacher publishes them."));
 }
@@ -234,7 +234,10 @@ async function problemPage(id, setId, task) {
 
   show(p.title,
     h("div", { className: "row" }, h("a", { href: "#/" }, "Problems"), h("span", { className: "muted" }, p.set),
-      p.siblings.map((x) => x === task ? h("strong", {}, "Problem " + x) : h("a", { href: `#/p/${setId}/${x}` }, "Problem " + x)),
+      p.siblings.map((x) => {
+        const label = "Problem " + x + (p.bonus?.includes(x) ? "*" : "");
+        return x === task ? h("strong", {}, label) : h("a", { href: `#/p/${setId}/${x}` }, label);
+      }),
       p.closes && h("span", { className: "muted" }, (p.closed ? "Closed " : "Closes ") + when(p.closes))),
     h("div", { className: "problem" }, statement, h("section", { className: "card work" },
       h("h2", {}, "Your solution"),
