@@ -87,6 +87,8 @@ function header() {
   document.getElementById("top").replaceChildren(h("nav", { ariaLabel: "Main" },
     h("a", { className: "name", href: "#/" }, "NLP Judge · 6COSC032C"),
     user && h("a", { href: "#/" }, "Problems"),
+    h("a", { href: "#/editor" }, "Code editor"),
+    !user && h("a", { href: "#/" }, "Sign in"),
     user?.is_admin && h("a", { href: "#/teacher" }, "Manage course"),
     user && h("span", {}, user.name),
     user && h("button", {
@@ -100,7 +102,147 @@ function table(heads, rows) {
     h("tbody", {}, rows.map((r) => h("tr", {}, r.map((c) => h("td", {}, c)))))));
 }
 
+// ---------- Python in the browser ----------
+
+const RUN_LIMIT = 20; // seconds; Python in a browser is several times slower than on the judge
+
+const python = {
+  worker: null, loaded: false, finish: null,
+  start() {
+    this.worker = new Worker("runner.js", { type: "module" });
+    this.loaded = false;
+    this.ready = new Promise((resolve, reject) => {
+      this.worker.onmessage = ({ data }) => {
+        if (data.type === "ready") { this.loaded = true; resolve(); }
+        else if (data.type === "broken") reject(new Error("Python could not be loaded: " + data.message));
+        else this.finish?.(data);
+      };
+      this.worker.onerror = () => reject(new Error("Python could not be loaded. Check your connection, or use a newer browser."));
+    });
+    this.ready.catch(() => { this.reset(); });
+  },
+  reset() { this.worker?.terminate(); this.worker = null; this.loaded = false; },
+  // Ends the running program, if any.
+  stop(reason = "stopped") { const f = this.finish; if (f) { this.reset(); f({ type: reason }); } },
+  async run(code, input) {
+    if (!this.worker) this.start();
+    await this.ready;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => this.stop("timeout"), RUN_LIMIT * 1000);
+      this.finish = (r) => {
+        clearTimeout(timer);
+        this.finish = null;
+        if (r.type === "crashed") this.reset();
+        resolve(r);
+      };
+      this.worker.postMessage({ code, input });
+    });
+  },
+};
+
+// Same rules as the judge's checker: compare tokens, and numbers within the tolerance if there is one.
+function sameOutput(expected, got, tolerance) {
+  const split = (t) => t.split(/\s+/).filter(Boolean);
+  const e = split(expected), g = split(got);
+  const num = (t) => (/^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(t) ? Number(t) : NaN);
+  return e.length === g.length && e.every((x, i) => x === g[i]
+    || (tolerance && Math.abs(num(x) - num(g[i])) <= tolerance * Math.max(1, Math.abs(num(x)))));
+}
+
+function makeEditor(box, draftKey, initial) {
+  const editor = CodeMirror(box, {
+    mode: "python", lineNumbers: true, indentUnit: 4, matchBrackets: true, autoCloseBrackets: true,
+    value: store.get(draftKey) ?? initial,
+    // Tab indents; Shift-Tab un-indents. Esc then Tab leaves the editor for keyboard users.
+    extraKeys: {
+      Tab: (cm) => cm.somethingSelected() ? cm.indentSelection("add") : cm.replaceSelection("    ", "end"),
+      "Shift-Tab": "indentLess",
+      "Ctrl-/": "toggleComment", "Cmd-/": "toggleComment",
+      Esc: (cm) => cm.getInputField().blur(),
+    },
+  });
+  editor.getInputField().setAttribute("aria-label", "Program code");
+  editor.on("change", () => store.set(draftKey, editor.getValue()));
+  return editor;
+}
+
+// Run buttons, an input box and the output. The caller places the buttons and attaches the editor.
+function runPanel(samples, tolerance) {
+  let editor;
+  const input = h("textarea", { rows: 5, spellcheck: false, value: samples[0]?.input ?? "" });
+  const output = h("div", { ariaLive: "polite" });
+  const run = h("button", { title: "Ctrl+Enter" }, "Run");
+  const check = samples.length > 0 && h("button", {}, "Run samples");
+  const stop = h("button", { hidden: true, onclick: () => python.stop() }, "Stop");
+
+  const report = (r) => {
+    if (r.type === "timeout") return h("p", {}, h("span", { className: "v bad" }, "Stopped"), ` after ${RUN_LIMIT} seconds. Look for an endless loop, or try a smaller input.`);
+    if (r.type === "stopped") return h("p", {}, h("span", { className: "v" }, "Stopped"));
+    if (r.type === "crashed") return h("p", {}, h("span", { className: "v bad" }, "Python crashed"), " It probably ran out of memory.");
+    return h("div", {},
+      h("p", {}, h("span", { className: "v " + (r.failed ? "bad" : "good") }, r.failed ? "Error" : "Finished"), h("span", { className: "muted" }, ` ${r.seconds.toFixed(2)} s in your browser`)),
+      r.stdout ? h("pre", {}, r.stdout.length > 20000 ? r.stdout.slice(0, 20000) + "\n… (shortened)" : r.stdout) : !r.stderr && h("p", { className: "muted" }, "The program printed nothing."),
+      r.stderr && h("pre", { className: "stderr" }, r.stderr));
+  };
+
+  async function busy(work) {
+    if (!stop.hidden) return;
+    run.disabled = true; if (check) check.disabled = true;
+    stop.hidden = false;
+    output.replaceChildren(h("p", { className: "muted" }, python.loaded ? "Running…" : "Starting Python. The first time takes a few seconds…"));
+    try { await work(); } catch (err) { output.replaceChildren(h("p", { className: "error" }, err.message)); }
+    run.disabled = false; if (check) check.disabled = false;
+    stop.hidden = true;
+  }
+
+  run.addEventListener("click", () => busy(async () => output.replaceChildren(report(await python.run(editor.getValue(), input.value)))));
+  if (check) check.addEventListener("click", () => busy(async () => {
+    const parts = [];
+    for (const [i, s] of samples.entries()) {
+      const r = await python.run(editor.getValue(), s.input);
+      const passed = r.type === "done" && !r.failed && sameOutput(s.output, r.stdout, tolerance);
+      parts.push(h("section", { className: "sub" }, h("header", {}, `Sample ${i + 1}`, h("span", { className: "v " + (passed ? "good" : "bad") }, passed ? "Correct" : "Not correct")),
+        !passed && [report(r), h("div", { className: "muted" }, "Expected output"), h("pre", {}, s.output)]));
+      output.replaceChildren(...parts);
+      if (r.type !== "done") break;
+    }
+  }));
+  return {
+    buttons: [run, check, stop].filter(Boolean),
+    body: h("div", {}, h("label", { className: "input" }, "Input for Run", input), output),
+    attach(cm) { editor = cm; cm.addKeyMap({ "Ctrl-Enter": () => run.click(), "Cmd-Enter": () => run.click() }); },
+  };
+}
+
+function loadFile(getEditor) {
+  const file = h("input", {
+    type: "file", accept: ".py", hidden: true,
+    onchange: async () => { if (file.files[0]) getEditor().setValue(await file.files[0].text()); file.value = ""; },
+  });
+  return [h("button", { onclick: () => file.click() }, "Load a .py file"), file];
+}
+
 // ---------- pages ----------
+
+function editorPage() {
+  const box = h("div", { className: "tall" });
+  const panel = runPanel([], null);
+  let editor;
+  show("Code editor", h("h1", {}, "Code editor"),
+    h("p", { className: "muted" }, "Python 3 with the standard library, running inside your browser. Nothing is sent to the server, and your code is saved on this device."),
+    h("div", { className: "problem" },
+      h("section", { className: "card" }, box, h("div", { className: "row" }, panel.buttons, loadFile(() => editor),
+        h("button", {
+          onclick: () => {
+            const url = URL.createObjectURL(new Blob([editor.getValue()], { type: "text/x-python" }));
+            h("a", { href: url, download: "main.py" }).click();
+            setTimeout(() => URL.revokeObjectURL(url), 5000);
+          },
+        }, "Download"))),
+      h("section", { className: "card" }, h("h2", {}, "Input and output"), panel.body)));
+  editor = makeEditor(box, "draft:editor", 'import re\nfrom collections import Counter\n\ntext = "The cat saw the dog. The dog saw the cat."\ntokens = re.findall(r"[a-z]+", text.lower())\nprint(Counter(tokens).most_common(3))\n');
+  panel.attach(editor);
+}
 
 function loginPage(registering = false) {
   const error = h("p", { className: "error", role: "alert" });
@@ -197,10 +339,7 @@ async function problemPage(id, setId, task) {
   const history = h("div");
   const locked = p.closed && !user.is_admin;
   const send = h("button", { className: "main", disabled: locked }, "Submit");
-  const file = h("input", {
-    type: "file", accept: ".py", hidden: true,
-    onchange: async () => { if (file.files[0]) editor.setValue(await file.files[0].text()); file.value = ""; },
-  });
+  const panel = runPanel(p.samples ?? [], p.tolerance);
 
   function drawHistory(subs) {
     history.replaceChildren(subs.length ? table(["#", "Sent", "Result"], subs.map((s) => [
@@ -241,23 +380,13 @@ async function problemPage(id, setId, task) {
       p.closes && h("span", { className: "muted" }, (p.closed ? "Closed " : "Closes ") + when(p.closes))),
     h("div", { className: "problem" }, statement, h("section", { className: "card work" },
       h("h2", {}, "Your solution"),
-      h("p", { className: "muted" }, "Python 3, standard library only. Read from standard input and print the answer."),
+      h("p", { className: "muted" }, "Python 3, standard library only. Run tests your program here in the browser; Submit sends it to the judge for a score."),
       editorBox,
-      h("div", { className: "row" }, send, h("button", { onclick: () => file.click() }, "Load a .py file"), file,
+      h("div", { className: "row" }, panel.buttons, send, loadFile(() => editor),
         locked && h("span", { className: "muted" }, "The deadline has passed.")),
-      error, result, h("h2", {}, "My submissions"), history)));
-  const editor = CodeMirror(editorBox, {
-    mode: "python", lineNumbers: true, indentUnit: 4, matchBrackets: true,
-    value: store.get(draftKey) ?? "import sys\n\ndata = sys.stdin.read()\n",
-    // Tab indents; Shift-Tab un-indents. Esc then Tab leaves the editor for keyboard users.
-    extraKeys: {
-      Tab: (cm) => cm.somethingSelected() ? cm.indentSelection("add") : cm.replaceSelection("    ", "end"),
-      "Shift-Tab": "indentLess",
-      Esc: (cm) => cm.getInputField().blur(),
-    },
-  });
-  editor.getInputField().setAttribute("aria-label", "Program code");
-  editor.on("change", () => store.set(draftKey, editor.getValue()));
+      panel.body, error, result, h("h2", {}, "My submissions"), history)));
+  const editor = makeEditor(editorBox, draftKey, "import sys\n\ndata = sys.stdin.read()\n");
+  panel.attach(editor);
   drawHistory(first);
   const pending = first.find((s) => s.status === "queued" || s.status === "running");
   if (pending) follow(pending.id);
@@ -334,6 +463,7 @@ async function teacherPage(id) {
 
 async function route() {
   const id = ++view;
+  python.stop();
   if (token && !user) {
     try { user = await api("/me"); } catch (err) {
       if (token) { header(); show("Offline", h("div", { className: "card" }, h("p", {}, err.message), h("button", { onclick: route }, "Try again"))); return; }
@@ -342,8 +472,9 @@ async function route() {
     if (id !== view) return;
   }
   header();
-  if (!user) { loginPage(); return; }
   const [page, a, b] = location.hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
+  if (page === "editor") { editorPage(); window.scrollTo(0, 0); return; }
+  if (!user) { loginPage(); return; }
   try {
     if (page === "p" && a && b) await problemPage(id, a, b);
     else if (page === "s" && a) await submissionPage(id, a);
