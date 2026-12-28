@@ -61,4 +61,13 @@ table.list{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums
 .sub{border-top:1px solid var(--line);padding:12px 0}
 .sub header{display:flex;justify-content:space-between;gap:12px;font-weight:600}
 .tests{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.spoiler{margin-top:14px}
+.spoiler>summary{cursor:pointer;font-weight:600;padding:10px 14px;border:1px solid var(--line);border-radius:6px;background:var(--bg)}
+.ainote{font-size:.74rem;line-height:1.45;color:var(--soft);margin:2px 0 10px}
+.quiz{border:1px solid var(--line);border-left:4px solid var(--brand);border-radius:6px;padding:16px;margin:12px 0}
+.quiz label{display:block;margin:0 0 16px}
+.quiz pre{margin:4px 0 6px;padding:6px 10px}
+.quiz label>input{display:block;width:100%;font-family:var(--mono)}
+.wrap{white-space:normal;margin:0;padding-left:0;min-width:260px;display:block;overflow-wrap:anywhere}
+ul.wrap{padding-left:18px}
 @media(max-width:900px){.problem,.set{grid-template-columns:minmax(0,1fr)}.work{position:static;max-height:none}main{padding:20px 14px 40px}#top nav{padding:12px 14px}}

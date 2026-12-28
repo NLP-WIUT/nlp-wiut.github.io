@@ -75,7 +75,8 @@ function score(v) {
 function status(s) {
   if (s.status === "done") return score(s.score);
   if (s.status === "error") return h("span", { className: "v bad" }, "Judge error");
-  return h("span", { className: "v wait" }, s.status === "running" ? "Judging…" : "In queue");
+  if (s.status === "dropped") return h("span", { className: "v" }, "Not finished");
+  return h("span", { className: "v wait" }, { running: "Judging…", quiz: "Waiting for your answers", preparing: "Preparing questions…", asking: "Preparing questions…" }[s.status] ?? "In queue");
 }
 
 function show(title, ...nodes) {
@@ -147,6 +148,34 @@ function sameOutput(expected, got, tolerance) {
   const num = (t) => (/^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(t) ? Number(t) : NaN);
   return e.length === g.length && e.every((x, i) => x === g[i]
     || (tolerance && Math.abs(num(x) - num(g[i])) <= tolerance * Math.max(1, Math.abs(num(x)))));
+}
+
+// Counts how a program got into the editor. The teacher sees it as a hint; the page tells students about it.
+function activity(draftKey) {
+  const key = "activity:" + draftKey;
+  let a = { typed: 0, pasted: 0, largest_paste: 0, seconds: 0 };
+  try { a = { ...a, ...JSON.parse(store.get(key)) }; } catch { /* start again */ }
+  let own = ""; // text cut or copied inside this editor may be pasted back freely
+  let last = 0;
+  return {
+    get: () => a,
+    watch(editor) {
+      for (const e of ["cut", "copy"]) editor.on(e, () => { own += "\n" + editor.getSelection(); });
+      editor.on("change", (_, c) => {
+        const text = c.text.join("\n"), n = text.trim().length;
+        if (c.origin === "+input") a.typed += text.length || 1;
+        else if ((c.origin === "paste" || c.origin === "setValue" || c.origin === "drop") && n && !own.includes(text)) {
+          a.pasted += n;
+          a.largest_paste = Math.max(a.largest_paste, n);
+        }
+        const now = Date.now(); // pauses longer than a minute do not count as work
+        if (now - last < 60000) a.seconds += (now - last) / 1000;
+        last = now;
+        store.set(key, JSON.stringify(a));
+      });
+    },
+    send: () => Object.fromEntries(Object.entries(a).map(([k, v]) => [k, Math.min(1e9, Math.round(v))])),
+  };
 }
 
 function makeEditor(box, draftKey, initial) {
@@ -295,8 +324,11 @@ async function homePage(id) {
       : h("p", { className: "card" }, "No problems are open yet. They appear here when your teacher publishes them."));
 }
 
+const WAITING = ["preparing", "asking", "queued", "running"];
+
 function resultView(sub) {
-  if (sub.status === "queued" || sub.status === "running") return h("p", {}, status(sub));
+  if (WAITING.includes(sub.status) || sub.status === "quiz") return h("p", {}, status(sub));
+  if (sub.status === "dropped") return h("p", {}, "You sent a newer version before answering the questions, so this one was not judged.");
   if (sub.status === "error" || !sub.result) return h("p", {}, "The judge had an internal problem with this submission. It is not your program's fault; tell your teacher.");
   const failedSample = sub.result.subtasks.flatMap((s) => s.tests).find((t) => (t.stderr || t.stdout) && t.verdict !== "SCORE");
   return h("div", {},
@@ -314,6 +346,63 @@ function resultView(sub) {
       }, `${i + 1}. ${t.verdict === "SCORE" ? t.quality.toFixed(1) + "%" : VERDICTS[t.verdict]}${t.time !== undefined ? ` · ${t.time.toFixed(2)} s` : ""}`))))));
 }
 
+// Questions about the student's own program. Calls done() when the round is over.
+function quizView(sub, note, done) {
+  const q = sub.quiz, end = Date.now() + q.seconds_left * 1000;
+  const error = h("p", { className: "error", role: "alert" });
+  const clock = h("strong", { role: "timer" });
+  const fields = q.questions.map(() => h("input", { required: true, maxLength: 200, autocomplete: "off", spellcheck: false }));
+  const written = h("textarea", { rows: 4, required: true, minLength: q.min_explanation, maxLength: 3000 });
+  const button = h("button", { className: "main" }, "Send answers");
+  const send = async () => {
+    error.textContent = "";
+    button.disabled = true;
+    try {
+      const r = await api(`/submissions/${sub.id}/answers`, { body: { answers: fields.map((f) => f.value), explanation: written.value } });
+      done(r.passed ? "" : r.late ? "The time was over, so here are new questions." : `${r.right} of ${r.total} answers were right, which is not enough. Look at your program again; here are new questions.`);
+    } catch (err) { error.textContent = err.message; button.disabled = false; }
+  };
+  const tick = () => {
+    const left = Math.max(0, Math.round((end - Date.now()) / 1000));
+    clock.textContent = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`;
+    if (!left && form.isConnected) {
+      clearInterval(timer);
+      form.replaceChildren(h("p", {}, "The time is over."), h("button", { type: "button", className: "main", onclick: (e) => { e.target.disabled = true; setTimeout(send, 0); } }, "Get new questions"), error);
+    } else if (!form.isConnected && left < q.seconds_left - 5) clearInterval(timer);
+  };
+  const form = h("form", { className: "quiz", onsubmit: (e) => { e.preventDefault(); send(); } },
+    h("h2", {}, "Questions about your program"),
+    note && h("p", { className: "v bad", role: "alert" }, note),
+    h("p", { className: "muted" }, "The judge ran your program with the input of Sample 1. Answer these questions about that run, and your program will be judged. You may run it above with extra print calls. Time left: ", clock),
+    q.questions.map((x, i) => h("label", {}, `${i + 1}. `, x.text.split("`").map((t, k) => (k % 2 ? h("code", {}, t) : t)),
+      h("pre", {}, `${x.line}  ${x.code}`), fields[i])),
+    q.questions.length > 0 && h("p", { className: "muted" }, "Write values as Python shows them, for example 3, the or [1, 2]. Three decimals are enough."),
+    h("label", {}, `${q.questions.length + 1}. `, q.written.split("`").map((t, k) => (k % 2 ? h("code", {}, t) : t)), h("small", { className: "muted" }, " In your own words. Your teacher can read this and may ask you about it."), written),
+    error, button);
+  const timer = setInterval(tick, 1000);
+  tick();
+  return form;
+}
+
+// Puts a note for AI assistants into everything that leaves the page: visibly between the sections, so that it is in
+// screenshots and photos, and in copied text. Samples stay clean, because students need them for testing.
+function protect(statement, p) {
+  const line = () => h("p", { className: "ainote", ariaHidden: "true" }, p.note);
+  const heads = [...statement.querySelectorAll("h2")].filter((x) => /^(Task|Input|Constraints|Samples)$/.test(x.textContent.trim()));
+  for (const x of heads) x.after(line());
+  if (!heads.length) statement.append(line());
+  statement.addEventListener("copy", (e) => {
+    const s = getSelection();
+    const inside = (n) => (n.nodeType === 1 ? n : n.parentElement)?.closest(".sample");
+    if (!s.rangeCount || s.isCollapsed || (inside(s.anchorNode) && inside(s.anchorNode) === inside(s.focusNode))) return;
+    const parts = s.toString().split(p.note).join("").split(/\n{2,}/).filter((x) => x.trim());
+    const note = `[${p.note}]`;
+    parts.splice(Math.ceil(parts.length / 2), 0, note);
+    e.clipboardData.setData("text/plain", [note, ...parts, ...(parts.length > 3 ? [note] : [])].join("\n\n"));
+    e.preventDefault();
+  });
+}
+
 async function problemPage(id, setId, task) {
   const base = `/problems/${encodeURIComponent(setId)}/${encodeURIComponent(task)}`;
   const [p, first] = await Promise.all([api(base), api(base + "/submissions")]);
@@ -321,6 +410,8 @@ async function problemPage(id, setId, task) {
   const draftKey = `draft:${user.student_id}:${setId}/${task}`;
   const statement = h("article", { className: "card statement" });
   statement.innerHTML = DOMPurify.sanitize(marked.parse(p.statement));
+  const title = statement.querySelector("h1");
+  const limits = title?.nextElementSibling;
   for (const pre of statement.querySelectorAll("pre")) {
     const box = h("div", { className: "sample" });
     pre.replaceWith(box);
@@ -332,6 +423,11 @@ async function problemPage(id, setId, task) {
     }, "Copy");
     box.append(pre, button);
   }
+  const spoiler = h("details", { className: "spoiler" }, h("summary", {}, h("span", {}, "Show the task")));
+  spoiler.append(...[...statement.childNodes].filter((n) => n !== title && n !== limits));
+  statement.append(spoiler);
+  spoiler.addEventListener("toggle", () => { spoiler.querySelector("summary span").textContent = spoiler.open ? "Hide the task" : "Show the task"; });
+  if (p.note) protect(statement, p);
 
   const editorBox = h("div");
   const error = h("p", { className: "error", role: "alert" });
@@ -346,14 +442,21 @@ async function problemPage(id, setId, task) {
       h("a", { href: "#/s/" + s.id }, String(s.id)), when(s.created), status(s)])) : h("p", { className: "muted" }, "Nothing submitted yet."));
   }
 
-  async function follow(subId) {
+  async function follow(subId, message = "") {
     for (let failures = 0; id === view;) {
       try {
         const sub = await api("/submissions/" + subId);
         failures = 0;
         if (id !== view) return;
+        if (sub.status === "quiz" && sub.quiz) {
+          const form = quizView(sub, message, (text) => { if (id === view) { result.replaceChildren(h("p", {}, status({ status: "queued" }))); follow(subId, text); } });
+          result.replaceChildren(form);
+          form.scrollIntoView({ block: "nearest" });
+          drawHistory(await api(base + "/submissions"));
+          return;
+        }
         result.replaceChildren(resultView(sub));
-        if (sub.status === "done" || sub.status === "error") { drawHistory(await api(base + "/submissions")); return; }
+        if (!WAITING.includes(sub.status)) { drawHistory(await api(base + "/submissions")); return; }
       } catch (err) {
         if (++failures > 5) { error.textContent = err.message; return; }
       }
@@ -365,7 +468,7 @@ async function problemPage(id, setId, task) {
     error.textContent = "";
     send.disabled = true;
     try {
-      const { id: subId } = await api(base + "/submit", { body: { code: editor.getValue() } });
+      const { id: subId } = await api(base + "/submit", { body: { code: editor.getValue(), activity: work.send() } });
       follow(subId);
     } catch (err) { error.textContent = err.message; }
     send.disabled = false;
@@ -381,14 +484,17 @@ async function problemPage(id, setId, task) {
     h("div", { className: "problem" }, statement, h("section", { className: "card work" },
       h("h2", {}, "Your solution"),
       h("p", { className: "muted" }, "Python 3, standard library only. Run tests your program here in the browser; Submit sends it to the judge for a score."),
+      p.quiz && h("p", { className: "muted" }, "Before judging, you answer a few questions about your own program. The judge also records how much of it was typed or pasted, and how long you worked. Your teacher can see this."),
       editorBox,
       h("div", { className: "row" }, panel.buttons, send, loadFile(() => editor),
         locked && h("span", { className: "muted" }, "The deadline has passed.")),
       panel.body, error, result, h("h2", {}, "My submissions"), history)));
   const editor = makeEditor(editorBox, draftKey, "import sys\n\ndata = sys.stdin.read()\n");
+  const work = activity(draftKey);
+  work.watch(editor);
   panel.attach(editor);
   drawHistory(first);
-  const pending = first.find((s) => s.status === "queued" || s.status === "running");
+  const pending = first.find((s) => WAITING.includes(s.status) || s.status === "quiz");
   if (pending) follow(pending.id);
 }
 
@@ -400,12 +506,27 @@ async function submissionPage(id, subId) {
     h("h1", {}, "Submission " + sub.id),
     h("p", {}, h("a", { href: `#/p/${sub.set_id}/${sub.task}` }, `${sub.task}. ${sub.title}`),
       h("span", { className: "muted" }, ` · ${sub.name} (${sub.student_id}) · ${when(sub.created)}`)),
-    h("div", { className: "problem" }, h("div", { className: "card" }, resultView(sub),
+    h("div", { className: "problem" }, h("div", { className: "card" }, resultView(sub), user.is_admin && evidence(sub),
       user.is_admin && h("button", {
         onclick: async () => { try { await api(`/admin/submissions/${sub.id}/rejudge`, { method: "POST" }); route(); } catch (err) { error.textContent = err.message; } },
       }, "Judge again"), error),
     h("div", { className: "card" }, h("h2", {}, "Program"), h("pre", { style: "max-height:none" }, sub.code))));
-  if (sub.status === "queued" || sub.status === "running") setTimeout(() => { if (id === view) route(); }, 1500);
+  if (WAITING.includes(sub.status)) setTimeout(() => { if (id === view) route(); }, 1500);
+}
+
+// For teachers: what the student answered, and signs that a talk may be useful.
+function evidence(sub) {
+  const a = sub.activity;
+  return h("section", { className: "sub" }, h("h2", {}, "Does the student understand it?"),
+    sub.signals?.length > 0 && h("ul", {}, sub.signals.map((s) => h("li", {}, s))),
+    a && h("p", { className: "muted" }, `${a.typed} characters typed, ${a.pasted} pasted (largest paste ${a.largest_paste}), about ${Math.round(a.seconds / 60)} min of editing.`),
+    sub.small_change && h("p", {}, "No questions: this is a small change of a program the student has already answered questions about."),
+    !sub.small_change && !sub.rounds?.length && h("p", { className: "muted" }, "No questions were answered for this submission."),
+    (sub.rounds ?? []).map((r, i) => h("div", {},
+      h("p", {}, h("strong", {}, `Round ${i + 1} `), h("span", { className: "v " + (r.passed ? "good" : "bad") }, r.passed ? "Passed" : r.late ? "Too late" : "Not passed"), h("span", { className: "muted" }, ` ${r.seconds} s`)),
+      r.questions.length > 0 && table(["Line", "Question", "Answer", "Correct"], r.questions.map((q) => [String(q.line), h("span", { className: "wrap" }, q.text.replaceAll("`", "")),
+        h("span", { className: "v " + (q.right ? "good" : "bad") }, q.given || "empty"), q.answer])),
+      r.explanation && h("p", {}, h("span", { className: "muted" }, r.written.replaceAll("`", "")), h("br"), r.explanation))));
 }
 
 async function teacherPage(id) {
@@ -418,17 +539,18 @@ async function teacherPage(id) {
     const visible = h("input", { type: "checkbox", checked: s.visible, ariaLabel: "Published: " + s.title });
     const opens = h("input", { type: "datetime-local", value: toLocal(s.opens), ariaLabel: "Opens: " + s.title });
     const closes = h("input", { type: "datetime-local", value: toLocal(s.closes), ariaLabel: "Closes: " + s.title });
+    const quiz = h("input", { type: "checkbox", checked: s.quiz, ariaLabel: "Questions before judging: " + s.title });
     const note = h("span", { className: "muted", role: "status" });
     const save = h("button", {
       onclick: async () => {
         note.textContent = "";
         try {
-          await api("/admin/sets/" + s.id, { method: "PUT", body: { visible: visible.checked, opens: fromLocal(opens.value), closes: fromLocal(closes.value) } });
+          await api("/admin/sets/" + s.id, { method: "PUT", body: { visible: visible.checked, opens: fromLocal(opens.value), closes: fromLocal(closes.value), quiz: quiz.checked } });
           note.textContent = " Saved";
         } catch (err) { note.textContent = " " + err.message; }
       },
     }, "Save");
-    return [s.title, visible, opens, closes, h("span", {}, save, note)];
+    return [s.title, visible, quiz, opens, closes, h("span", {}, save, note)];
   };
   const reset = (r) => h("button", {
     onclick: async (e) => {
@@ -439,10 +561,21 @@ async function teacherPage(id) {
       } catch (err) { alert(err.message); }
     },
   }, "Reset password");
+  const reviewBox = h("div", { ariaLive: "polite" });
+  const review = async (setId) => {
+    reviewBox.replaceChildren();
+    if (!setId) return;
+    try {
+      const rows = await api("/admin/review/" + setId);
+      reviewBox.replaceChildren(rows.length ? table(["Student", "Problem", "Score", "#", "Signals"], rows.map((r) => [`${r.name} (${r.student_id})`, r.task, score(r.score),
+        h("a", { href: "#/s/" + r.id }, String(r.id)), r.signals.length ? h("ul", { className: "wrap" }, r.signals.map((x) => h("li", {}, x))) : h("span", { className: "muted" }, "None")]))
+        : h("p", { className: "muted" }, "No judged submissions in this set yet."));
+    } catch (err) { reviewBox.replaceChildren(h("p", { className: "error" }, err.message)); }
+  };
   show("Manage course", h("h1", {}, "Manage course"),
     h("section", { className: "card" }, h("h2", {}, "Problem sets"),
-      h("p", { className: "muted" }, "Students see a set only when it is published and its opening time has passed. Leave a time empty for no limit."),
-      table(["Set", "Published", "Opens", "Closes", ""], sets.map(setRow))),
+      h("p", { className: "muted" }, "Students see a set only when it is published and its opening time has passed. Leave a time empty for no limit. With Questions on, students answer questions about their own program before it is judged."),
+      table(["Set", "Published", "Questions", "Opens", "Closes", ""], sets.map(setRow))),
     h("section", { className: "card" }, h("div", { className: "row" }, h("h2", { style: "margin:0" }, "Gradebook"),
       h("button", {
         onclick: async () => {
@@ -453,6 +586,10 @@ async function teacherPage(id) {
       }, "Download CSV")),
       book.rows.length ? table(["Student ID", "Name", ...book.columns, ""], book.rows.map((r) => [
         r.student_id, r.name, ...r.scores.map((v) => v ?? "–"), reset(r)])) : h("p", { className: "muted" }, "No students have registered yet.")),
+    h("section", { className: "card" }, h("h2", {}, "Who should I talk to?"),
+      h("p", { className: "muted" }, "Signals such as large pastes, failed questions and similar programs. They are not proof: ask the student to explain or change a few lines of the program in person."),
+      h("div", { className: "row" }, h("select", { ariaLabel: "Set to review", onchange: (e) => review(e.target.value) },
+        h("option", { value: "" }, "Choose a set"), sets.map((s) => h("option", { value: s.id }, s.title)))), reviewBox),
     h("section", { className: "card" }, h("h2", {}, "Latest submissions"),
       subs.length ? table(["#", "Sent", "Student", "Problem", "Result"], subs.map((s) => [
         h("a", { href: "#/s/" + s.id }, String(s.id)), when(s.created), `${s.name} (${s.student_id})`, `${s.set_id}/${s.task}`, status(s)]))
